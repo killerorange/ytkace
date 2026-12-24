@@ -6,11 +6,13 @@
 #import <AVKit/AVKit.h>
 #import <MediaAccessibility/MediaAccessibility.h>
 #import <UIKit/UIKit.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #import "../../YTKACE.h"
 #import "../../Runtime/Hooking.h"
 #import "../../Runtime/Preferences.h"
 #import "../Downloads/DownloadLog.h"
+#import "../Downloads/YTKACEDownloadPlayerController.h"
 
 NSString * const YTKACEPiPCaptionsKey = @"YTKACE.Preference.Player.PiPCaptions";
 
@@ -25,7 +27,7 @@ static void YTKACECollectCaptionLines(UIView *view, NSMutableArray<NSString *> *
     if (depth > 8 || view.hidden || view.alpha < 0.01) return;
     if ([NSStringFromClass(view.class) isEqualToString:@"YTCaptionLineLabel"] && [view isKindOfClass:UILabel.class]) {
         NSString *text = [((UILabel *)view).text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (text.length != 0) [lines addObject:text];
+        if (text.length != 0 && ![lines.lastObject isEqualToString:text]) [lines addObject:text];
         return;
     }
     for (UIView *subview in view.subviews) YTKACECollectCaptionLines(subview, lines, depth + 1);
@@ -38,14 +40,28 @@ static void YTKACECollectCaptionWindows(UIView *view, NSMutableArray<NSString *>
     if ([NSStringFromClass(view.class) isEqualToString:@"YTCaptionWindowView"]) {
         NSMutableArray<NSString *> *lines = [NSMutableArray array];
         YTKACECollectCaptionLines(view, lines, 0);
-        if (lines.count != 0) [cues addObject:[lines componentsJoinedByString:@" "]];
+        // Hand-made captions can show the same cue in two windows at once (#382): once is enough.
+        NSString *cue = [lines componentsJoinedByString:@" "];
+        if (cue.length != 0 && ![cues containsObject:cue]) [cues addObject:cue];
+        else if (cue.length != 0) YTKACEPiPCaptionsLog(@"skipped a repeated cue: %@", cue);
         return;
     }
     for (UIView *subview in view.subviews) YTKACECollectCaptionWindows(subview, cues, depth + 1);
 }
 
+// Turning captions off (CC) only hides the overlay: YouTube keeps filling it.
+static BOOL YTKACECaptionsTurnedOff(UIView *overlay) {
+    SEL enabled = NSSelectorFromString(@"captionsEnabled");
+    for (UIResponder *r = overlay.nextResponder; r != nil; r = r.nextResponder) {
+        if (![NSStringFromClass(r.class) isEqualToString:@"YTMainAppVideoPlayerOverlayViewController"]) continue;
+        return [r respondsToSelector:enabled] && !((BOOL (*)(id, SEL))objc_msgSend)(r, enabled);
+    }
+    return NO;
+}
+
 static NSString *YTKACECurrentCaptionText(void) {
     for (UIView *overlay in YTKACECaptionOverlays.allObjects) {
+        if (YTKACECaptionsTurnedOff(overlay)) continue;
         NSMutableArray<NSString *> *cues = [NSMutableArray array];
         for (UIView *subview in overlay.subviews) YTKACECollectCaptionWindows(subview, cues, 0);
         if (cues.count != 0) return [cues componentsJoinedByString:@"\n"];
@@ -307,6 +323,9 @@ static void YTKACELogWindows(void) {
     YTKACEPiPCaptionsLog(@"no PiP video view; windows: %@", [names componentsJoinedByString:@", "]);
 }
 
+BOOL YTKACEPiPOwnPlayerActive(void); // PiPControls.mm
+NSString *YTKACEPiPOwnCaptionText(void);
+
 static void YTKACEPiPCaptionsTick(void) {
     if (!YTKACEFeatureEnabled(YTKACEPiPCaptionsKey)) {
         [YTKACEPiPCaptions removeFromSuperview];
@@ -329,7 +348,10 @@ static void YTKACEPiPCaptionsTick(void) {
     }
     if (!CGRectEqualToRect(YTKACEPiPCaptions.frame, host.bounds)) YTKACEPiPCaptions.frame = host.bounds;
     if (host.subviews.lastObject != YTKACEPiPCaptions) [host bringSubviewToFront:YTKACEPiPCaptions];
-    NSString *text = YTKACECurrentCaptionText();
+    // YouTube's captions only go with YouTube's own picture. While YTKACE's own player is in PiP,
+    // YouTube's is paused, so the track is timed by the player in PiP. A download has none.
+    NSString *text = YTKACELibraryPiP.sharedPiP.active ? nil
+        : YTKACEPiPOwnPlayerActive() ? YTKACEPiPOwnCaptionText() : YTKACECurrentCaptionText();
     if (![text isEqualToString:YTKACEPiPCaptions.text] && !(text == nil && YTKACEPiPCaptions.text == nil)) {
         if (YTKACEPiPTextLogs < 12) {
             YTKACEPiPTextLogs++;
