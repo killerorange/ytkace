@@ -213,9 +213,31 @@ bool YTKACEEntryRenderer(const std::string &entry, std::string &renderer,
     return false;
 }
 
+// The bar's bare icon look, as on Ask and ⋯: style 3, kind 4, field 40 set. No title: even
+// hidden it takes room and pushes the icon out of its slot.
+void YTKACEMakeBareIcon(std::vector<PBField> &button) {
+    bool hasFlag = false;
+    for (PBField &field : button) {
+        if (field.type != 0) continue;
+        if (field.number == 11) field.value = 3;
+        if (field.number == 13) field.value = 4;
+        if (field.number == 40) { field.value = 1; hasFlag = true; }
+    }
+    button.erase(std::remove_if(button.begin(), button.end(), [](const PBField &field) {
+        return field.number == 3 && field.type == 2;
+    }), button.end());
+    if (!hasFlag) {
+        PBField flag;
+        flag.number = 40;
+        flag.type = 0;
+        flag.value = 1;
+        button.push_back(flag);
+    }
+}
+
 // Drops the text from the buttons inside a ⋯ item, like Save's toggle, which
-// wraps its buttons instead of being one.
-bool YTKACEStripButtonTitles(std::string &message, int depth) {
+// wraps its buttons instead of being one. bareIcons also gives them the bar's look.
+bool YTKACEStripButtonTitles(std::string &message, int depth, bool bareIcons = false) {
     if (depth > 8) return false;
     std::vector<PBField> fields;
     if (!PBParse(message, fields)) return false;
@@ -225,7 +247,12 @@ bool YTKACEStripButtonTitles(std::string &message, int depth) {
         if (field.type == 2) {
             if (field.number == YTKACEButtonRenderer) {
                 std::vector<PBField> button;
-                if (PBParse(field.bytes, button)) {
+                if (!PBParse(field.bytes, button)) button.clear();
+                if (bareIcons && !button.empty()) {
+                    YTKACEMakeBareIcon(button);
+                    field.bytes = PBSerialize(button);
+                    changed = true;
+                } else if (!button.empty()) {
                     const size_t before = button.size();
                     button.erase(std::remove_if(button.begin(), button.end(), [](const PBField &part) {
                         return part.number == 3 && part.type == 2;
@@ -235,7 +262,7 @@ bool YTKACEStripButtonTitles(std::string &message, int depth) {
                         changed = true;
                     }
                 }
-            } else if (YTKACEStripButtonTitles(field.bytes, depth + 1)) {
+            } else if (YTKACEStripButtonTitles(field.bytes, depth + 1, bareIcons)) {
                 changed = true;
             }
         }
@@ -254,7 +281,17 @@ std::string YTKACEBarVersion(const std::string &renderer) {
         // Save's menu version has a "Save" label that, even hidden, pushes the
         // icon out of its slot on some devices.
         std::string copy = renderer;
-        YTKACEStripButtonTitles(copy, 0);
+        const bool save = fields.front().number == YTKACESaveRenderer;
+        YTKACEStripButtonTitles(copy, 0, save);
+        // Its toggle keeps the menu row's style (7), which draws the icon right of the middle; 0 is the bar's.
+        std::vector<PBField> top, toggle;
+        if (save && PBParse(copy, top) && top.size() == 1 && PBParse(top.front().bytes, toggle)) {
+            for (PBField &field : toggle) {
+                if (field.number == 4 && field.type == 0) field.value = 0;
+            }
+            top.front().bytes = PBSerialize(toggle);
+            copy = PBSerialize(top);
+        }
         // Download's menu version is laid out as a pill (style 9), which leaves
         // its icon 16pt from the left of a bar slot. Style 7 is the plain icon.
         if (fields.front().number == YTKACEDownloadRenderer) {
@@ -271,24 +308,7 @@ std::string YTKACEBarVersion(const std::string &renderer) {
         return copy;
     }
     if (!PBParse(fields.front().bytes, button)) return renderer;
-    // Ask and ⋯ are bare icons: style 3, kind 4, field 40 set.
-    bool hasFlag = false;
-    for (PBField &field : button) {
-        if (field.number == 11 && field.type == 0) field.value = 3;
-        if (field.number == 13 && field.type == 0) field.value = 4;
-        if (field.number == 40 && field.type == 0) { field.value = 1; hasFlag = true; }
-    }
-    // No title: even hidden it takes room and pushes the icon left.
-    button.erase(std::remove_if(button.begin(), button.end(), [](const PBField &field) {
-        return field.number == 3 && field.type == 2;
-    }), button.end());
-    if (!hasFlag) {
-        PBField flag;
-        flag.number = 40;
-        flag.type = 0;
-        flag.value = 1;
-        button.push_back(flag);
-    }
+    YTKACEMakeBareIcon(button);
     return PBSerialize({PBMessage(YTKACEButtonRenderer, PBSerialize(button))});
 }
 
@@ -1093,7 +1113,70 @@ int YTKACEStripLockups(std::string &message, int depth, const YTKACELockupStrip 
     return removed;
 }
 
+// The box under the video (comments, Ask, membership...) lists its pages' titles and their contents
+// apart, each marked with the page's type. Taking both out drops the page and its dot.
+const uint64_t YTKACECardModelField = 408379376;
+const uint64_t YTKACECardMembershipPage = 24;
+const char *const YTKACECardMarker = "video_metadata_carousel";
+
+int YTKACEStripMembershipPage(std::string &pages) {
+    std::vector<PBField> fields;
+    if (!PBParse(pages, fields)) return 0;
+    std::vector<PBField> kept;
+    kept.reserve(fields.size());
+    int removed = 0, titles = 0;
+    for (PBField &field : fields) {
+        // Titles are field 1 with their type in 7, contents field 2 with it in 15.
+        const bool title = field.number == 1 && field.type == 2;
+        if (title || (field.number == 2 && field.type == 2)) {
+            std::vector<PBField> parts;
+            bool membership = false;
+            if (PBParse(field.bytes, parts)) {
+                for (const PBField &part : parts) {
+                    if (part.number == (title ? 7 : 15) && part.type == 0 && part.value == YTKACECardMembershipPage) membership = true;
+                }
+            }
+            if (membership) {
+                removed++;
+                continue;
+            }
+            if (title) titles++;
+        }
+        kept.push_back(std::move(field));
+    }
+    // The only page: leave it, an empty box would stay behind.
+    if (removed == 0 || titles == 0) return 0;
+    pages = PBSerialize(kept);
+    return removed;
+}
+
+int YTKACEStripMembershipCard(std::string &message, int depth, bool inModel) {
+    if (depth > 40) return 0;
+    std::vector<PBField> fields;
+    if (!PBParse(message, fields)) return 0;
+    int removed = 0;
+    for (PBField &field : fields) {
+        if (field.type != 2) continue;
+        if (inModel) {
+            if (field.number == 1) removed += YTKACEStripMembershipPage(field.bytes);
+        } else if (PBContains(field.bytes, YTKACECardMarker)) {
+            removed += YTKACEStripMembershipCard(field.bytes, depth + 1, field.number == YTKACECardModelField);
+        }
+    }
+    if (removed != 0) message = PBSerialize(fields);
+    return removed;
+}
+
 }  // namespace
+
+static NSData *YTKACEWithoutMembershipCard(NSData *data) {
+    if (!YTKACEFeatureEnabled(@"YTKACE.Preference.Overlay.MembershipCardHidden") ||
+        memmem(data.bytes, data.length, YTKACECardMarker, strlen(YTKACECardMarker)) == NULL) return data;
+    std::string message((const char *)data.bytes, data.length);
+    const int removed = YTKACEStripMembershipCard(message, 0, false);
+    YTKACEDebugLog(@"membership", @"card parts removed=%d", removed);
+    return removed == 0 ? data : [NSData dataWithBytes:message.data() length:message.size()];
+}
 
 static bool YTKACEDataHasAny(NSData *data, const char *const *markers, size_t count) {
     for (size_t i = 0; i < count; i++) {
@@ -1126,6 +1209,7 @@ static NSData *YTKACERewrittenResponse(NSData *data) {
     static const char marker[] = "id.video.like.button";
     if (data.length == 0 || !YTKACEFeatureEnabled(@"YTKACE.Preference.Enabled")) return data;
     data = YTKACEWithoutProducts(data, @"watch");
+    data = YTKACEWithoutMembershipCard(data);
     NSArray *order = YTKACEPreferenceObject(@"YTKACE.Preference.ActionBar.Order");
     if (![order isKindOfClass:NSArray.class]) order = @[];
     NSMutableSet *hidden = [NSMutableSet set];
